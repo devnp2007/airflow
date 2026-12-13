@@ -759,20 +759,24 @@ def _find_nul(value: Any) -> str | None:
 
 def _describe_nul(dag: LazyDeserializedDAG) -> str | None:
     """Say which field of a Dag has a NUL character that PostgreSQL can't store, or return None."""
-    fields = dag.data["dag"]
-    if conf.getboolean("core", "compress_serialized_dags"):
+    compressed = conf.getboolean("core", "compress_serialized_dags")
+    dag_fields = dag.data["dag"]
+    if compressed:
         # The serialized Dag is stored as bytes, which can hold a NUL. Only the fields that are also
-        # written to text columns can't have one.
+        # written to text columns (including each task's owner, joined into dag.owners) can't have one.
         fields = {
-            name: fields.get(name) for name in ("description", "dag_display_name", "tags", "owner_links")
+            name: dag_fields.get(name) for name in ("description", "dag_display_name", "tags", "owner_links")
         }
+    else:
+        fields = dag_fields
     for name, value in fields.items():
         if name != "tasks" and (text := _find_nul(value)) is not None:
             return f"{name!r}: {text}"
     # Tasks go last: they repeat the Dag's params, which should be reported as the Dag's.
-    for task in fields.get("tasks", ()):
+    for task in dag_fields.get("tasks", ()):
         task_fields = task[Encoding.VAR]
-        for name, value in task_fields.items():
+        items = (("owner", task_fields.get("owner")),) if compressed else task_fields.items()
+        for name, value in items:
             if (text := _find_nul((name, value))) is not None:
                 return f"{name!r} of task {task_fields['task_id']!r}: {text}"
     return None

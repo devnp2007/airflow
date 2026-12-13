@@ -1461,11 +1461,16 @@ class TestUpdateDagParsingResults:
         [stored] = session.scalars(select(ParseImportError)).all()
         assert stored.filename == "abc.py"
 
-    def _sync_dag_with_nul(self, session, *, bash_command="true", **dag_kwargs) -> dict[tuple[str, str], str]:
+    def _sync_dag_with_nul(
+        self, session, *, bash_command="true", owner: str | None = None, **dag_kwargs
+    ) -> dict[tuple[str, str], str]:
         """Sync a good Dag and one with the given values from the same file, and return the import errors."""
         good_dag = DAG(dag_id="good_dag", schedule=None)
         nul_dag = DAG(dag_id="nul_dag", schedule=None, **dag_kwargs)
-        BashOperator(task_id="run", bash_command=bash_command, dag=nul_dag)
+        if owner is None:
+            BashOperator(task_id="run", bash_command=bash_command, dag=nul_dag)
+        else:
+            BashOperator(task_id="run", bash_command=bash_command, owner=owner, dag=nul_dag)
         for dag in (good_dag, nul_dag):
             dag.fileloc = dag.relative_fileloc = "abc.py"
 
@@ -1526,6 +1531,7 @@ class TestUpdateDagParsingResults:
         [
             pytest.param({"description": "a\x00b"}, False, id="text-column"),
             pytest.param({"params": {"sep": Param("a\x00b", type="string")}}, True, id="param"),
+            pytest.param({"owner": "a\x00b"}, False, id="task-owner"),
             pytest.param({"bash_command": "cut -d '\x00'"}, True, id="task-field"),
         ],
     )
@@ -1541,6 +1547,31 @@ class TestUpdateDagParsingResults:
 
         assert bool(import_errors) is not stored
         assert (session.get(DagModel, "nul_dag") is not None) is stored
+
+    @pytest.mark.parametrize(
+        ("compressed", "bash_command", "owner", "expected"),
+        [
+            pytest.param(
+                False, "true", "a\x00b", r"'owner' of task 'run': 'a\x00b'", id="uncompressed-owner"
+            ),
+            pytest.param(True, "true", "a\x00b", r"'owner' of task 'run': 'a\x00b'", id="compressed-owner"),
+            pytest.param(
+                False,
+                "cut -f1\x00",
+                "airflow",
+                r"'bash_command' of task 'run': 'cut -f1\x00'",
+                id="uncompressed-bash-command",
+            ),
+            pytest.param(True, "cut -d '\x00'", "airflow", None, id="compressed-bash-command"),
+        ],
+    )
+    def test_describe_nul_task_fields(self, compressed, bash_command, owner, expected):
+        from airflow.dag_processing.collection import _describe_nul
+
+        dag = DAG(dag_id="nul_dag", schedule=None)
+        BashOperator(task_id="run", bash_command=bash_command, owner=owner, dag=dag)
+        with conf_vars({("core", "compress_serialized_dags"): str(compressed)}):
+            assert _describe_nul(LazyDeserializedDAG.from_dag(dag)) == expected
 
     @pytest.mark.backend("mysql", "sqlite")
     @pytest.mark.usefixtures("clean_db")
